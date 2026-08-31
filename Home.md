@@ -645,20 +645,6 @@ The default constructor uses input pin 45 and output pin 46.
 
 ---
 
-## TLV.h — TLV320AIC3104 Codec
-
-The TLV driver is implemented only on ESP32. Other platforms provide a
-source-compatible stub whose `begin()` returns `false`.
-
-```cpp
-TLV tlv(sdaPin, sclPin);
-tlv.begin(SAMPLE_RATE); // Call after audioStart()
-```
-
-Move I2S DIN from GPIO21 when using this codec (I2C conflict).
-
----
-
 ## Wav.h — WAV and ADPCM File Loading
 
 Loads PCM WAV files from SdFat storage, supports streaming reads, and can load
