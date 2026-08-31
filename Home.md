@@ -2,8 +2,6 @@
 
 A 16-bit audio synthesis library for ESP8266, ESP32, RP2040/RP2350 (Pico), and Teensy 4.x using I2S DACs and ADCs.
 
-Validated against the library headers and examples on 31 August 2026.
-
 ---
 
 ## Quick Start
