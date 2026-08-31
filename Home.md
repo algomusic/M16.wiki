@@ -625,7 +625,7 @@ codec.volume(0.5f);
 
 ---
 
-## Sync.h — GPIO Sync Clock
+## Sync.h — Audio Sync Clock
 
 Sends/receives analogue sync pulses (Korg Volca, Pocket Operators).
 
