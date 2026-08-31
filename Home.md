@@ -220,7 +220,7 @@ svf2.reset();
 
 ### Bob.h — Moog Ladder Filter
 
-4-pole lowpass with tanh saturation. Warmer character than SVF.
+Floating point 4-pole lowpass with tanh saturation. Warmer character than SVF.
 
 ```cpp
 Bob bob;
