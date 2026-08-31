@@ -1,6 +1,8 @@
 # M16 Library API Reference
 
-A 16-bit audio synthesis library for ESP8266, ESP32, RP2040/RP2350 (Pico), and Teensy 4.x using I2S DACs.
+A 16-bit audio synthesis library for ESP8266, ESP32, RP2040/RP2350 (Pico), and Teensy 4.x using I2S DACs and ADCs.
+
+Validated against the library headers and examples on 31 August 2026.
 
 ---
 
@@ -28,7 +30,7 @@ void audioUpdate() {
 }
 ```
 
-Every sketch must include `M16.h`, call `audioStart()` in `setup()`, and implement `audioUpdate()` which calls `audioBlockWrite(left, right)`.
+Every M16 audio sketch must include `M16.h`, call `audioStart()` in `setup()`, and implement `audioUpdate()` which calls `audioBlockWrite(left, right)` exactly once per generated frame.
 
 ---
 
@@ -41,9 +43,19 @@ Every sketch must include `M16.h`, call `audioStart()` in `setup()`, and impleme
 | `audioStart()` | Initialize I2S and start audio tasks. Call once in `setup()`. |
 | `audioBlockWrite(left, right)` | Submit a stereo frame. Use in all new sketches. |
 | `setIsDualCore(bool)` | `false` = dedicated audio core (default, recommended for serial chains). `true` = block-partitioned dual-core for independent voice arrays. Must be called before `audioStart()`. |
-| `setSampleRate(uint32_t)` | Set sample rate in Hz (default 44100). Call before `audioStart()`. |
-| `seti2sPins(bck, ws, dout, din)` | Configure I2S pins. Call before `audioStart()`. |
-| `useInternalDAC()` | Enable ESP32/ESP32-S2 internal 8-bit DAC output. Call before `audioStart()`. |
+| `setSampleRate(int)` | Set sample rate in Hz (default 44100). Call before `audioStart()` and before pitch/frequency setup. Teensy Audio remains fixed at 44.1 kHz. |
+| `seti2sPins(bck, ws, dout, din)` | Configure I2S pins before `audioStart()` on ESP32 and Pico. ESP8266 and Teensy routing is fixed. |
+| `useInternalDAC()` | Request the 8-bit internal DAC on chips that provide one. Unsupported ESP32 variants fall back to external I2S. |
+| `audioInputStart()` | Start the separate I2S input path on Pico and Teensy. ESP32 input starts with `audioStart()` when DIN is not `-1`; ESP8266 input is not implemented by M16. |
+
+### Platform Behaviour
+
+| Platform | Default audio execution | Important limitation |
+|----------|-------------------------|----------------------|
+| ESP8266 | Single-core callback | Fixed pins, limited RAM; M16 input is not implemented. |
+| ESP32 family | One dedicated audio task by default | Independent voice arrays may opt into dual-core partitioning. Internal DAC exists only on chips whose ESP-IDF reports DAC support. |
+| Pico / Pico 2 | Dedicated Core 1 by default | Independent voices may opt into partitioning; original Pico needs `audioLoop()` to service cooperative partition jobs. |
+| Teensy 4.x | PJRC AudioStream blocks on one Cortex-M7 core | Fixed 44.1 kHz PJRC I2S routing; `setIsDualCore()` and `seti2sPins()` are compatibility no-ops. |
 
 ### Dual-Core Partition API
 
@@ -66,11 +78,23 @@ void audioUpdate() {
 | `audioIsFinalizerCore()` | True on the post-processing core (Core 0 on ESP32, Core 1 on RP2040). |
 | `setAudioPostProcessCallback(fn)` | Register a master effects callback that runs on the combined mix once per frame. |
 
+The callback signature is `void fn(int32_t& left, int32_t& right)`. Put shared
+master reverb, delay, chorus, filtering, compression, or final gain there;
+per-voice effects with one instance per voice remain inside the partition loop.
+
+ESP32 partition diagnostics include `audioBlockSyncTimeoutCount()`,
+`audioBlockConsecutiveSyncTimeoutCount()`,
+`audioBlockMaxConsecutiveSyncTimeoutCount()`,
+`audioBlockLateProducerRecoveryCount()`, `audioDmaWriteTimeoutCount()`, and the
+producer/DMA starvation-yield counters. Pico-family diagnostics include
+`picoAudioBlockFallbackCount()`, `picoAudioBlockWorkerClaimCount()`,
+`picoAudioBlockWriteErrorCount()`, and `picoAudioBlockWorkerIsAutomatic()`.
+
 ### Pico Family
 
 | Function | Description |
 |----------|-------------|
-| `audioLoop()` | Service Pico cooperative jobs. Required in `loop()` on Pico; harmless no-op on Pico 2. |
+| `audioLoop()` | Service cooperative partition jobs on the original Pico when `setIsDualCore(true)` is used. Harmless in dedicated mode and a no-op with Pico 2's automatic worker. |
 
 ### Utilities
 
@@ -134,6 +158,9 @@ void setup() {
 | `disableAntiAlias()` | Disable FM depth cap (for feedback FM, intentional aliasing). |
 | `next()` | Get next sample (fast). |
 | `next2()` | Get next sample (interpolated, higher quality). |
+| `nextUnlocked()` | Avoid atomic phase advance when one partition exclusively owns the oscillator. |
+| `setSandH(bool)` | Enable sample-and-hold playback of a noise table. |
+| `noiseGen(grainSize)` | Generate noise whose table value is held for `grainSize` table entries. |
 
 ### Modulation
 
@@ -149,6 +176,7 @@ void setup() {
 | `nextWTrans(table, windowSize, dual, invert)` | Window transform. |
 
 **Dual-core FM rule:** Always use the `Osc&` overloads (`phMod(osc, ...)`) instead of calling `.next()` separately to avoid race conditions.
+The `*Unlocked` methods are only for oscillator/filter state permanently owned by one audio partition.
 
 ---
 
@@ -182,8 +210,12 @@ env.setMaxLevel(1.0); // 0.0-1.0 peak gain
 | `setResetOnStart(bool)` | Each trigger begins from zero. |
 | `setResetTransition(ms)` | Glide to zero before attack when reset enabled. |
 | `setDecayRepeats(n)` | Repeat decay phase (claps, guiro). |
+| `retriggerRelease()` | Restart release from the current value using the latest timing parameters. |
+| `getAttack()` / `getRelease()` | Return configured millisecond durations. |
+| `getStartTime()` | Return the audio-frame index where the pending start was first evaluated. |
 
 **Pattern:** Trigger in `loop()`, read `getValue()` per sample in `audioUpdate()`.
+`start()` publishes a pending start; the first audio-rate evaluation anchors it so short attacks begin at their exact starting level.
 
 ---
 
@@ -238,7 +270,16 @@ EMA ema;
 ema.setFreq(5000);
 int16_t lp = ema.nextLPF(input);
 int16_t hp = ema.nextHPF(input);
+
+ema.setCutoff(0.5f);            // Beginner-friendly normalized cutoff
+float cutoff = ema.getCutoff(); // 0.0-1.0
+ema.reset();                    // Clear filter history
 ```
+
+`setCoefficient()` accepts a precomputed 10-1024 coefficient. Use
+`EMA::coefficientForCutoff()` during setup when building lookup tables; ordinary
+control code should prefer `setFreq()` or `setCutoff()`. Coefficient changes are
+safe between control and audio contexts.
 
 ---
 
@@ -314,6 +355,7 @@ int16_t mono = fx.reverb(input);
 fx.reverbStereo(inL, inR, outL, outR);
 fx.reverbStereo2(inL, inR, outL, outR);     // With allpass preprocessing, half-rate CPU
 fx.reverbStereoInterp(inL, inR, outL, outR); // Half-rate CPU saver
+fx.resetReverbInterp();                       // Explicitly reset interpolation history
 ```
 
 For dual-core: use `setAudioPostProcessCallback()` to run reverb on the combined mix.
@@ -333,6 +375,10 @@ fx.setChorusSpread(0.5);        // Stereo width 0.0-1.0
 int16_t mono = fx.chorus(input);
 fx.chorusStereo(inL, inR, outL, outR);
 ```
+
+Stereo chorus uses independent left/right triangle LFOs with slightly different
+rates. `setChorusStereoDetune()` controls their rate separation, producing a
+slowly evolving stereo relationship instead of mirrored modulation.
 
 ### Compression
 
@@ -369,6 +415,8 @@ Gain gain;
 gain.setLevel(768);       // 0-1024
 gain.setLevel(0.75f);     // 0.0-1.0
 int32_t out = gain.next(input);
+int level = gain.getLevel();
+float normal = gain.getLevelNormal();
 ```
 
 ---
@@ -392,10 +440,16 @@ samp.setInterpolation(true);
 samp.setEdgeFade(true);        // Granular click reduction
 samp.setNearZeroSmooth(true);  // Reduce quantisation clicks
 
+Samp::initSharedEnvelope(2048, 0.8f, 0); // Gaussian grain envelope
+samp.setEnvPhaseOffset(0.25f);
+
 samp.start();
 int16_t mono = samp.next();
 bool playing = samp.nextStereo(leftOut, rightOut);
 ```
+
+`nextStereo()` returns whether playback remains active. `nextLeft()` and
+`nextRight()` are also available, but `nextStereo()` keeps stereo frames paired.
 
 ### Flash-Stored Samples
 
@@ -422,6 +476,8 @@ int16_t out = phys.pluck(noiseInput, 440.0, 0.99); // input, freq, depth
 phys.setPluckFreq(440.0f);
 int16_t out = phys.pluck(noiseInput, 0.99);
 phys.resetPluck();
+phys.setPluckSilenceThreshold(4); // terminate low-level integer tails
+phys.setPluckDampCutoff(0.5f);    // normalized damping cutoff
 
 // Digital waveguide:
 int16_t out = phys.waveguide(noiseInput, 440.0, 0.99);
@@ -436,14 +492,15 @@ Standalone Freeverb-style reverb (different character to FX.h reverb).
 ```cpp
 Verb verb;
 verb.setHighQuality(true);  // 8 combs + 4 allpass. Call before init().
-verb.init();                 // Allocate buffers. Call in setup().
-verb.setRoomSize(0.8);      // 0.0-1.0
-verb.setDamping(0.3);       // 0.0-1.0
-verb.setWetMix(0.5);
-verb.setStereoWidth(1.0);
+verb.setUsePSRAM(true);      // Call before init(); ignored if unavailable
+verb.initVerbSafe();         // Allocate buffers. Call in setup().
+verb.setReverbLength(0.8);   // 0.0-1.0 room size / decay
+verb.setDampening(0.3);      // 0.0-1.0 HF absorption
+verb.setReverbMix(0.5);      // 0=dry, 1=wet
+verb.setWidth(1.0);          // 0=mono, 1=full stereo
 
-int16_t mono = verb.next(input);
-verb.nextStereo(inL, inR, outL, outR);
+int16_t mono = verb.reverb(input);
+verb.reverbStereo(inL, inR, outL, outR);
 ```
 
 ---
@@ -503,6 +560,10 @@ double ms = Seq::calcStepDelta(120, 4, 2); // BPM, slice, div
 
 ## MIDI16.h — MIDI I/O
 
+Lightweight UART MIDI for ESP32, ESP8266, and Pico-family boards. MIDI16 does
+not currently configure a Teensy UART or USB MIDI endpoint; use Teensyduino's
+MIDI or USB MIDI facilities on Teensy.
+
 ```cpp
 MIDI16 midi(rxPin, txPin); // ESP32 defaults: rx=37, tx=38
 
@@ -526,7 +587,10 @@ int16_t bpm = midi.clockToBpm();
 ```cpp
 midi.beginClockTask();       // Start high-priority clock task
 midi.setClockSendBpm(120.0); // Auto-send clock pulses
+midi.stopClockSend();
 ```
+
+The background clock task and queued-TX diagnostic counters are ESP32-only.
 
 ---
 
@@ -539,7 +603,27 @@ int16_t r = mic.nextRight();
 mic.nextStereo(l, r);
 ```
 
-Call `audioInputStart()` after `audioStart()` on RP2040 and Teensy.
+Call `audioInputStart()` before reading on Pico and Teensy; it may be called
+before `audioStart()`, as in `AudioPassthrough`. On ESP32 the RX channel starts
+with `audioStart()` whenever DIN is not `-1`.
+
+Teensy uses PJRC `AudioInputI2S` with DIN 8, LRCLK 20, BCLK 21, and MCLK 23 when
+required. Input is captured into fixed storage with one 128-frame AudioStream
+block (~2.9 ms) of latency, so unread input cannot exhaust `AudioMemory`.
+Generic microphones must be clocked I2S slaves, not PDM devices. The Teensy
+Audio Board additionally needs an `AudioControlSGTL5000` object configured in
+the sketch.
+
+```cpp
+// Optional Teensy Audio Board codec control (provided by Teensyduino):
+AudioControlSGTL5000 codec;
+
+// After audioStart():
+codec.enable();
+codec.inputSelect(AUDIO_INPUT_MIC); // or AUDIO_INPUT_LINEIN
+codec.micGain(30);
+codec.volume(0.5f);
+```
 
 ---
 
@@ -548,7 +632,7 @@ Call `audioInputStart()` after `audioStart()` on RP2040 and Teensy.
 Sends/receives analogue sync pulses (Korg Volca, Pocket Operators).
 
 ```cpp
-Sync sync(outPin, inPin);
+Sync sync(inPin, outPin);
 sync.setPPQN(2);
 sync.setOutBpm(120.0f);
 
@@ -559,10 +643,14 @@ bool beat = sync.receivePulse(millis());
 ```
 
 Requires a ~2:1 voltage divider on output (3.3V -> ~1.4V).
+The default constructor uses input pin 45 and output pin 46.
 
 ---
 
 ## TLV.h — TLV320AIC3104 Codec
+
+The TLV driver is implemented only on ESP32. Other platforms provide a
+source-compatible stub whose `begin()` returns `false`.
 
 ```cpp
 TLV tlv(sdaPin, sclPin);
@@ -573,13 +661,45 @@ Move I2S DIN from GPIO21 when using this codec (I2C conflict).
 
 ---
 
+## Wav.h — WAV and ADPCM File Loading
+
+Loads PCM WAV files from SdFat storage, supports streaming reads, and can load
+M16 ADPCM data from flash. `Wav` owns or borrows the decoded sample buffer;
+pass its metadata to `Samp` or use `Samp::loadFromFlash()`.
+
+```cpp
+SdFs sd;
+Wav wav;
+
+wav.initSD(sd, csPin, sckPin, misoPin, mosiPin);
+wav.setMaxAllocation(2 * 1024 * 1024); // optional byte limit
+if (wav.load("/sample.wav")) {
+  Samp sample;
+  sample.setTable(wav.getBuffer(), wav.getFrameCount(),
+                  wav.getSampleRate(), wav.getChannels());
+}
+```
+
+File navigation includes `countWavFiles()`, `loadFirst()`, `loadNext()`,
+`loadPrev()`, and `loadNumber()`. Streaming uses `openForStreaming()`,
+`readFramesFast()` / `readFramesWrapFast()`, then `closeForStreaming()`.
+`loadFromFlash()` reads exported ADPCM data; `compress()` and
+`exportToHeader()` provide offline preparation helpers.
+
+---
+
 ## Default I2S Pins
 
-| Platform | BCLK | LRCLK | DOUT | DIN |
-|----------|------|-------|------|-----|
-| ESP8266 | GPIO15 | GPIO2 | GPIO3 | - |
-| ESP32 | GPIO16 | GPIO17 | GPIO18 | GPIO21 |
-| RP2040 | GPIO16 | GPIO17 | GPIO18 | GPIO19 |
+| Platform | Output BCLK | Output LRCLK | DOUT | DIN | Input clocks |
+|----------|-------------|--------------|------|-----|--------------|
+| ESP8266 | GPIO15 | GPIO2 | GPIO3 | Not implemented by M16 | Hardware input uses GPIO13 BCLK, GPIO14 LRCLK, GPIO12 DIN |
+| ESP32 | GPIO16 | GPIO17 | GPIO18 | GPIO21 | Shares output BCLK/LRCLK |
+| Pico / Pico 2 | GPIO16 | GPIO17 | GPIO18 | GPIO19 | Separate BCLK GPIO20, LRCLK GPIO21 by default |
+| Teensy 4.x | Pin 21 | Pin 20 | Pin 7 | Pin 8 | Shares BCLK/LRCLK; MCLK pin 23 |
+
+ESP32 and Pico output pins are configurable with `seti2sPins()`. Pico's current
+separate input clock remains output BCLK + 4. ESP8266 and Teensy pin routing is
+fixed.
 
 ---
 
@@ -590,5 +710,4 @@ Move I2S DIN from GPIO21 when using this codec (I2C conflict).
 - Use PSRAM for large buffers: `isPSRAMAvailable()` checks availability.
 - SVF is stable up to ~21% of sample rate. Use SVF2 or Bob for high resonance.
 - For dual-core polyphony, use `setAudioPostProcessCallback()` for master reverb/chorus.
-- Pico requires `audioLoop()` in `loop()`.
-
+- Original Pico partitioned mode requires `audioLoop()` in `loop()`; dedicated mode does not, and Pico 2's automatic worker makes it a no-op.
