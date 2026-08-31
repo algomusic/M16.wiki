@@ -312,6 +312,7 @@ fx.setReverbSize(4.0);        // Memory multiplier
 
 int16_t mono = fx.reverb(input);
 fx.reverbStereo(inL, inR, outL, outR);
+fx.reverbStereo2(inL, inR, outL, outR);     // With allpass preprocessing, half-rate CPU
 fx.reverbStereoInterp(inL, inR, outL, outR); // Half-rate CPU saver
 ```
 
