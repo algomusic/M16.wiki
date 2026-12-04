@@ -292,10 +292,33 @@ svf.reset(); // Clear state
 ```cpp
 SVF2 svf2;
 svf2.setFreq(1000);
-svf2.setRes(0.8); // 0.01-1.0, gain-compensated
+svf2.setRes(0.8); // 0.0-1.0, gain-compensated
 int16_t lp = svf2.nextLPF(input);
 svf2.reset();
 ```
+
+`SVF2::setFreq()` accepts 0 Hz up to 19.5% of the sample rate (about 8.6 kHz
+at 44.1 kHz). Values outside that range are clamped.
+
+### Filter Pitch Tracking
+
+`SVF`, `SVF2`, `Bob`, `Bobi`, and `EMA` share these control-rate methods:
+
+```cpp
+filter.setFreq(1000);                // Base cutoff in Hz
+filter.setPitchTrackingAmount(1.0f); // Follow the played note by octaves
+filter.setPitchTracking(69);         // MIDI note 69 leaves the base unchanged
+```
+
+`setPitchTracking(int)` takes a MIDI note; a floating-point argument instead
+takes a frequency in Hz. An amount of `0` disables tracking, `1` follows the
+note's octave changes, and `-1` inverts them. The reference is MIDI note 69
+(440 Hz). Call these methods from control code, not once per audio sample.
+`setPitchTrackingBaseFrequency(hz)` changes the base cutoff. Tracking is
+applied automatically by default; advanced modulation code can disable that
+with `setPitchTrackingAutoApply(false)` and read
+`getPitchTrackedFrequency()` instead. Each filter still clamps its resulting
+cutoff to its own supported range.
 
 ### Bob.h — Moog Ladder Filter
 
@@ -396,13 +419,13 @@ int16_t out = bbd.next(input);
 ```cpp
 FX fx;
 int16_t out = fx.softClip(sample, 3.0);      // Tube-style
-int16_t out = fx.softClipAtan(sample, 3.0);  // Warm atan
-int16_t out = fx.softClipCubic(sample, 3.0); // Bright
-int16_t out = fx.softClipTanh(sample, 3.0);  // Balanced
-int16_t out = fx.waveFold(sample, 2.0);      // Wave folding
-int16_t out = fx.overdrive(sample, 2.0);     // Filtered overdrive
-int16_t out = fx.bitCrush(sample, 8);        // Bit depth 1-16
-int16_t out = fx.softClipAsym(sample, 4.5f); // Asymmetric saturation
+out = fx.softClipAtan(sample, 3.0);         // Warm atan
+out = fx.softClipCubic(sample, 3.0);        // Bright
+out = fx.softClipTanh(sample, 3.0);         // Balanced
+out = fx.waveFold(sample, 2.0);             // Wave folding
+out = fx.overdrive(sample, 2.0);            // Filtered overdrive
+out = fx.bitCrush(sample, 8);               // Bit depth 1-16
+out = fx.softClipAsym(sample, 4.5f);        // Asymmetric saturation
 ```
 
 `softClipAtan(sample, amount)` uses a fixed read-only table for variable drive,
@@ -413,7 +436,7 @@ the integer lookup directly.
 
 ```cpp
 int16_t out = fx.softLimit(sample);           // Linear below 85% full scale
-int16_t out = fx.softLimit(sample, 0.9f);     // Custom threshold
+out = fx.softLimit(sample, 0.9f);             // Custom threshold
 ```
 
 ### Reverb
@@ -565,13 +588,13 @@ int16_t out = phys.pluck(noiseInput, 440.0, 0.99); // input, freq, depth
 
 // Or with stored frequency:
 phys.setPluckFreq(440.0f);
-int16_t out = phys.pluck(noiseInput, 0.99);
+out = phys.pluck(noiseInput, 0.99);
 phys.resetPluck();
 phys.setPluckSilenceThreshold(4); // terminate low-level integer tails
 phys.setPluckDampCutoff(0.5f);    // normalized damping cutoff
 
 // Digital waveguide:
-int16_t out = phys.waveguide(noiseInput, 440.0, 0.99);
+out = phys.waveguide(noiseInput, 440.0, 0.99);
 ```
 
 ---
@@ -632,6 +655,8 @@ double ms = arp.calcStepDelta(120, 4); // BPM, subdivision
 ```
 
 Directions: `ARP_ORDER`, `ARP_UP`, `ARP_UP_DOWN`, `ARP_DOWN`, `ARP_RANDOM`, `ARP_RANDOM2`.
+The arpeggiator stores at most 12 notes; keep the array and count within that
+limit.
 
 ## Seq.h — Step Sequencer
 
@@ -666,7 +691,7 @@ deferred startup does not make concurrent control calls safe. ESP8266 and Pico
 retain their existing constructor startup.
 
 ```cpp
-MIDI16 midi(rxPin, txPin); // ESP32 defaults: rx=37, tx=38
+MIDI16 midi; // ESP32 defaults: rx=37, tx=38; or MIDI16 midi(rxPin, txPin)
 
 midi.sendNoteOn(channel, pitch, velocity);
 midi.sendNoteOff(channel, pitch, velocity);
@@ -757,15 +782,18 @@ pass its metadata to `Samp` or use `Samp::loadFromFlash()`.
 ```cpp
 SdFs sd;
 Wav wav;
+Samp sample;
 
-wav.initSD(sd, csPin, sckPin, misoPin, mosiPin);
 wav.setMaxAllocation(2 * 1024 * 1024); // optional byte limit
-if (wav.load("/sample.wav")) {
-  Samp sample;
+if (wav.initSD(sd, csPin, sckPin, misoPin, mosiPin) &&
+    wav.load("/sample.wav")) {
   sample.setTable(wav.getBuffer(), wav.getFrameCount(),
                   wav.getSampleRate(), wav.getChannels());
 }
 ```
+
+Keep the `Wav` object alive while `Samp` uses its buffer. `initSD()` and
+`load()` return `false` on failure; handle both results before playback.
 
 File navigation includes `countWavFiles()`, `loadFirst()`, `loadNext()`,
 `loadPrev()`, and `loadNumber()`. Streaming uses `openForStreaming()`,
@@ -780,11 +808,16 @@ File navigation includes `countWavFiles()`, `loadFirst()`, `loadNext()`,
 | Platform | Output BCLK | Output LRCLK | DOUT | DIN | Input clocks |
 |----------|-------------|--------------|------|-----|--------------|
 | ESP8266 | GPIO15 | GPIO2 | GPIO3 | Not implemented by M16 | Hardware input uses GPIO13 BCLK, GPIO14 LRCLK, GPIO12 DIN |
-| ESP32 | GPIO16 | GPIO17 | GPIO18 | GPIO21 | Shares output BCLK/LRCLK |
+| ESP32 family (external I2S) | GPIO38 | GPIO39 | GPIO40 | GPIO18 | Shares output BCLK/LRCLK |
 | Pico / Pico 2 | GPIO16 | GPIO17 | GPIO18 | GPIO19 | Separate BCLK GPIO20, LRCLK GPIO21 by default |
 | Teensy 4.x | Pin 21 | Pin 20 | Pin 7 | Pin 8 | Shares BCLK/LRCLK; MCLK pin 23 |
 
-ESP32 and Pico output pins are configurable with `seti2sPins()`. Pico's current
+These are the defaults in M16's active ESP32 driver and match ESP32-S3 wiring
+that uses those pins. M16 applies the same defaults to every ESP32 variant, so
+set board-appropriate pins with `seti2sPins(bck, ws, dout, din)` before
+`audioStart()` on other ESP32 boards. Pass `-1` for `din` when no audio input is
+connected; this avoids starting an unused input channel. Pico output pins are
+also configurable with `seti2sPins()`. Pico's current
 separate input clock remains output BCLK + 4. ESP8266 and Teensy pin routing is
 fixed.
 
