@@ -148,10 +148,11 @@ void setup() {
 | Function | Description |
 |----------|-------------|
 | `setFreq(hz)` | Set frequency in Hz. |
-| `setPitch(midi)` | Set frequency from MIDI note. |
+| `setPitch(midi)` / `getPitch()` | Set or read the MIDI pitch. |
 | `setPhase(0.0-1.0)` | Set phase position. |
 | `setSpread(amount)` | Detuning thickness (e.g. `0.01`). |
-| `setPulseWidth(0.05-0.95)` | PWM duty cycle. |
+| `setPulseWidth(duty)` / `getPulseWidth()` | Set or read the requested PWM duty, clamped to 0.001–0.999. |
+| `setPulseWidthSmoothing(ms)` | Ramp later PWM duty changes over 0–1000 ms; default 0 applies them immediately. Set the sample rate first. |
 | `setCMRatio(ratio)` | C:M ratio for FM anti-aliasing depth cap. |
 | `disableAntiAlias()` | Disable FM depth cap (for feedback FM, intentional aliasing). |
 | `next()` | Get next sample (fast). |
@@ -159,6 +160,8 @@ void setup() {
 | `nextUnlocked()` | Avoid atomic phase advance when one partition exclusively owns the oscillator. |
 | `setSandH(bool)` | Enable sample-and-hold playback of a noise table. |
 | `noiseGen(grainSize)` | Generate noise whose table value is held for `grainSize` table entries. |
+| `setNoiseSeed(seed)` | Make this oscillator's generated noise and Perlin field repeatable. |
+| `setDC(bool)` | Output a constant positive full-scale sample instead of the waveform while enabled. |
 
 ### Modulation
 
@@ -169,7 +172,7 @@ void setup() {
 | `phModInt(modulator, scaledIndex)` | Integer FM (faster). |
 | `phModInt(modOsc, scaledIndex)` | Integer FM, dual-core safe paired advance. |
 | `phModIntUnlocked(...)` | Integer FM when one audio core exclusively owns the carrier or oscillator pair. |
-| `phModMorphIntUnlocked(...)` | Integer FM plus wavetable morphing for an exclusively owned carrier. |
+| `phModMorphQ10SingleOwner(modulator, index, table, amountQ10)` | FM plus wavetable morphing for a carrier with one audio owner; `amountQ10` runs from 0 to 1024. |
 | `ringMod(audioIn)` | Ring modulation. |
 | `feedback(index)` | Self-feedback FM. |
 | `nextMorph(table, amount)` | Crossfade between current and target table. |
@@ -177,6 +180,50 @@ void setup() {
 
 **Dual-core FM rule:** Always use the `Osc&` overloads (`phMod(osc, ...)`) instead of calling `.next()` separately to avoid race conditions.
 The `*Unlocked` methods are only for oscillator/filter state permanently owned by one audio partition.
+
+### Perlin Gradient-Vector Noise
+
+`Osc` also provides a continuous two-dimensional Perlin gradient-vector field.
+It returns `NoiseVector2`, whose `x` and `y` members are signed 16-bit audio
+values. This is separate from wavetable noise: no `noiseGen()` call or
+wavetable allocation is needed. Use either component as audio, use them as a
+stereo pair, or use a slower time-based read for control modulation.
+
+```cpp
+#include "M16.h"
+#include "Osc.h"
+
+Osc perlin;
+
+void setup() {
+  perlin.setNoiseSeed(1234);                  // Optional repeatable field
+  perlin.setPerlinVectorPosition(0.0f, 0.0f); // Starting coordinates
+  perlin.setPerlinVectorSpeed(350.0f, 217.0f); // X/Y noise units per second
+  audioStart();
+}
+
+void loop() {}
+
+void audioUpdate() {
+  NoiseVector2 value = perlin.getPerlinVectorNext();
+  audioBlockWrite(value.x, value.y);
+}
+```
+
+| Method | Use |
+|--------|-----|
+| `setPerlinVectorPosition(x, y)` | Reset the stream to these 2D coordinates. |
+| `setPerlinVectorSpeed(xSpeed, ySpeed)` | Move through the field in noise units per second; negative speeds move backwards. |
+| `getPerlinVectorNext()` | Return and advance one audio-rate vector. Call once per output frame from one audio owner. |
+| `getPerlinVector2D(x, y)` | Read a vector at fixed coordinates without advancing the stream. |
+| `getPerlinVectorNow()` | Read the time-based position using `millis()` without advancing the audio stream. |
+| `getPerlinVectorValue(timeMs)` | Read the time-based position at an explicit millisecond timestamp. |
+
+The position and speed setters also have overloads with an explicit `timeMs`
+argument. A speed change preserves the time-based position at that timestamp.
+For a simple sketch, set the position and speed in `setup()` before
+`audioStart()`. See `examples/PerlinNoiseVector` for a control-rate speed
+modulation example.
 
 ---
 
@@ -280,8 +327,8 @@ int16_t out = bob.next(input);
 
 `nextLPF()`, `setCutoff()`, `setNormalisedCutoff()`, `getCutoff()`,
 `getNormalisedCutoff()`, `getFreq()`, `reset()`, and `setThreadSafe()` match
-the `Bob` API. Use the `BobiBenchmark` example to compare execution time on a
-particular board; results depend on its CPU, compiler, and optimization flags.
+the `Bob` API. Compare execution time on the target board when choosing between
+them; results depend on its CPU, compiler, and optimization flags.
 
 ### EMA.h — Simple IIR Filter
 
@@ -355,14 +402,12 @@ int16_t out = fx.softClipTanh(sample, 3.0);  // Balanced
 int16_t out = fx.waveFold(sample, 2.0);      // Wave folding
 int16_t out = fx.overdrive(sample, 2.0);     // Filtered overdrive
 int16_t out = fx.bitCrush(sample, 8);        // Bit depth 1-16
-int16_t out = fx.softClipAsym(sample, 4.5f); // 1=clean 3/4 level, 8=full drive
+int16_t out = fx.softClipAsym(sample, 4.5f); // Asymmetric saturation
 ```
 
 `softClipAtan(sample, amount)` uses a fixed read-only table for variable drive,
 with no per-sample `atan()` call or setup requirement. At amount 1.0 it uses
-the integer lookup directly. The former `softClipAtan1Fast(sample)` was removed;
-use `softClipAtan(sample, 1.0f)` instead. `initSoftClipAtan1Table()` remains
-callable but does no work.
+the integer lookup directly.
 
 ### Transparent Limiting
 
@@ -434,11 +479,14 @@ fx.compressionStereo(inL, inR, outL, outR);
 fx.setShapeTableSoftClip(5.0);
 int16_t out = fx.waveShaper(input, 0.8);
 
-// Modulate the carrier's atan shaping drive with a live source sample.
-int16_t realtimeOut = fx.waveShaperRealTime(carrier, sourceSample, amount);
+// Blend a dry sample with a live shaped sample supplied by the sketch.
+int16_t liveOut = fx.waveShaperLive(drySample, shapedSample, amount);
 ```
 
-`waveShaperRealTime()` uses `sourceSample` to vary the cubic shaping drive from 1× to 4× at full amount, then blends from dry to shaped output. It avoids `atan()` in the per-sample path, consumes the supplied sample, and does not advance an oscillator.
+`waveShaperLive()` crossfades between its two supplied samples: `amount` 0
+returns `drySample`, and 1 returns `shapedSample`. The sketch must generate
+the shaped sample itself; this method does not calculate a transfer curve or
+advance an oscillator.
 
 ### Smoothing
 
@@ -606,6 +654,16 @@ double ms = Seq::calcStepDelta(120, 4, 2); // BPM, slice, div
 Lightweight UART MIDI for ESP32, ESP8266, and Pico-family boards. MIDI16 does
 not currently configure a Teensy UART or USB MIDI endpoint; use Teensyduino's
 MIDI or USB MIDI facilities on Teensy.
+
+On ESP32, a global `MIDI16 midi(rxPin, txPin)` stores the pins without starting
+the UART during global construction. The first `read()`, send operation, or
+`beginClockTask()` starts it automatically at 31,250 baud, 8N1. Call those
+operations from `setup()` or later. No manual `Serial2.begin()` is required;
+failed initialization is retried on the next operation. For reception from the
+end of setup onward, call `midi.read()` once in setup or start the clock task
+there. Initialize from one control context before other tasks use the instance;
+deferred startup does not make concurrent control calls safe. ESP8266 and Pico
+retain their existing constructor startup.
 
 ```cpp
 MIDI16 midi(rxPin, txPin); // ESP32 defaults: rx=37, tx=38
