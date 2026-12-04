@@ -41,7 +41,7 @@ Every M16 audio sketch must include `M16.h`, call `audioStart()` in `setup()`, a
 | `audioStart()` | Initialize I2S and start audio tasks. Call once in `setup()`. |
 | `audioBlockWrite(left, right)` | Submit a stereo frame. Use in all new sketches. |
 | `setIsDualCore(bool)` | `false` = dedicated audio core (default, recommended for serial chains). `true` = block-partitioned dual-core for independent voice arrays. Must be called before `audioStart()`. |
-| `setSampleRate(int)` | Set sample rate in Hz (default 44100). Call before `audioStart()` and before pitch/frequency setup. Teensy Audio remains fixed at 44.1 kHz. |
+| `setSampleRate(int)` | Set sample rate in Hz (default 48000). Call before `audioStart()` and before pitch/frequency setup. Teensy Audio remains fixed at 44.1 kHz. |
 | `seti2sPins(bck, ws, dout, din)` | Configure I2S pins before `audioStart()` on ESP32 and Pico. ESP8266 and Teensy routing is fixed. |
 | `useInternalDAC()` | Request the 8-bit internal DAC on chips that provide one. Unsupported ESP32 variants fall back to external I2S. |
 | `audioInputStart()` | Start the separate I2S input path on Pico and Teensy. ESP32 input starts with `audioStart()` when DIN is not `-1`; ESP8266 input is not implemented by M16. |
@@ -168,6 +168,8 @@ void setup() {
 | `phMod(modOsc, index)` | FM with atomically paired carrier+modulator advance (dual-core safe). |
 | `phModInt(modulator, scaledIndex)` | Integer FM (faster). |
 | `phModInt(modOsc, scaledIndex)` | Integer FM, dual-core safe paired advance. |
+| `phModIntUnlocked(...)` | Integer FM when one audio core exclusively owns the carrier or oscillator pair. |
+| `phModMorphIntUnlocked(...)` | Integer FM plus wavetable morphing for an exclusively owned carrier. |
 | `ringMod(audioIn)` | Ring modulation. |
 | `feedback(index)` | Self-feedback FM. |
 | `nextMorph(table, amount)` | Crossfade between current and target table. |
@@ -259,6 +261,28 @@ bob.setRes(0.8); // 0.0-1.0
 int16_t out = bob.next(input);
 ```
 
+### Bobi.h — Integer-Optimized Moog Ladder Filter
+
+Drop-in alternative to `Bob` with the same cutoff, resonance, oversampling,
+soft-knee saturation, and output compensation. Its audio-rate processing uses
+Q-format integer state and coefficients plus a shared fixed-point nonlinear
+lookup table. Floating point is used only when parameters change and when the
+shared table is constructed at startup.
+
+```cpp
+#include "Bobi.h"
+
+Bobi bob;
+bob.setFreq(1000);
+bob.setRes(0.8); // 0.0-1.0
+int16_t out = bob.next(input);
+```
+
+`nextLPF()`, `setCutoff()`, `setNormalisedCutoff()`, `getCutoff()`,
+`getNormalisedCutoff()`, `getFreq()`, `reset()`, and `setThreadSafe()` match
+the `Bob` API. Use the `BobiBenchmark` example to compare execution time on a
+particular board; results depend on its CPU, compiler, and optimization flags.
+
 ### EMA.h — Simple IIR Filter
 
 Minimal CPU single-pole low/high pass.
@@ -308,7 +332,7 @@ BBD bbd;
 bbd.setTime(200);        // ms
 bbd.setScanRate(1.0);    // Clock rate multiplier
 bbd.setLevel(0.8);
-bbd.setDelayMix(0.5);    // 0=dry, 1=wet
+bbd.setDelayMix(0.5);    // Equal-power crossfade: 0=dry, 1=wet
 bbd.setFeedback(true);
 bbd.setFeedbackLevel(0.5);
 bbd.setFiltered(2);      // 0-4
@@ -331,7 +355,14 @@ int16_t out = fx.softClipTanh(sample, 3.0);  // Balanced
 int16_t out = fx.waveFold(sample, 2.0);      // Wave folding
 int16_t out = fx.overdrive(sample, 2.0);     // Filtered overdrive
 int16_t out = fx.bitCrush(sample, 8);        // Bit depth 1-16
+int16_t out = fx.softClipAsym(sample, 4.5f); // 1=clean 3/4 level, 8=full drive
 ```
+
+`softClipAtan(sample, amount)` uses a fixed read-only table for variable drive,
+with no per-sample `atan()` call or setup requirement. At amount 1.0 it uses
+the integer lookup directly. The former `softClipAtan1Fast(sample)` was removed;
+use `softClipAtan(sample, 1.0f)` instead. `initSoftClipAtan1Table()` remains
+callable but does no work.
 
 ### Transparent Limiting
 
@@ -348,15 +379,23 @@ fx.setReverbLength(0.8);      // 0.0-1.0
 fx.setReverbMix(0.3);         // Wet 0.0-1.0
 fx.setDampening(0.3);         // HF absorption
 fx.setReverbSize(4.0);        // Memory multiplier
+fx.setReverbShimmer(0.25);    // 0.0-1.0, default off
 
 int16_t mono = fx.reverb(input);
 fx.reverbStereo(inL, inR, outL, outR);
 fx.reverbStereo2(inL, inR, outL, outR);     // With allpass preprocessing, half-rate CPU
 fx.reverbStereoInterp(inL, inR, outL, outR); // Half-rate CPU saver
+fx.reverbStereoInterpUnlocked(inL, inR, outL, outR); // One post-process owner
 fx.resetReverbInterp();                       // Explicitly reset interpolation history
 ```
 
 For dual-core: use `setAudioPostProcessCallback()` to run reverb on the combined mix.
+
+On ESP32, RP2040/Pico 2, and Teensy 4, the default size `4.0` uses a
+4096-sample power-of-two buffer per delay line for fast wrapping. Very large
+sizes, constrained legacy targets, or a failed fast-buffer allocation use the
+`Del`-based fallback. `reverbUsesOptimizedPath()` reports the selected path
+after initialization.
 
 ### Chorus
 
@@ -372,6 +411,7 @@ fx.setChorusSpread(0.5);        // Stereo width 0.0-1.0
 
 int16_t mono = fx.chorus(input);
 fx.chorusStereo(inL, inR, outL, outR);
+fx.chorusStereoUnlocked(inL, inR, outL, outR); // One post-process owner
 ```
 
 Stereo chorus uses independent left/right triangle LFOs with slightly different
@@ -393,7 +433,12 @@ fx.compressionStereo(inL, inR, outL, outR);
 ```cpp
 fx.setShapeTableSoftClip(5.0);
 int16_t out = fx.waveShaper(input, 0.8);
+
+// Modulate the carrier's atan shaping drive with a live source sample.
+int16_t realtimeOut = fx.waveShaperRealTime(carrier, sourceSample, amount);
 ```
+
+`waveShaperRealTime()` uses `sourceSample` to vary the cubic shaping drive from 1× to 4× at full amount, then blends from dry to shaped output. It avoids `atan()` in the per-sample path, consumes the supplied sample, and does not advance an oscillator.
 
 ### Smoothing
 
